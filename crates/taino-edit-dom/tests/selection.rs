@@ -275,3 +275,37 @@ fn read_selection_when_dom_selection_is_outside_returns_none() {
     let _ = document.body().unwrap().remove_child(&outside);
     cleanup(root);
 }
+
+#[wasm_bindgen_test]
+fn utf16_selection_tracks_insertions_before_the_same_text_node() {
+    let s = schema();
+    let make = |blocks| s.node("doc", Default::default(), blocks, vec![]).unwrap();
+    let p = para(&s, "🌊 Test first line");
+    let (mut view, root) = attach(make(vec![p.clone()]), s.clone());
+    let text = root.first_child().unwrap().first_child().unwrap();
+    selection().set_base_and_extent(&text, 3, &text, 7).unwrap();
+    assert_eq!(
+        view.read_selection(),
+        Some(Selection::Text { anchor: 3, head: 7 })
+    );
+    let prefix = para(&s, "preface");
+    let start = prefix.node_size();
+    view.update(make(vec![prefix, p.clone()]));
+    let model = Selection::Text {
+        anchor: start + 7,
+        head: start + 3,
+    };
+    view.set_selection(model).unwrap();
+    let sel = selection();
+    assert!(sel.anchor_node().unwrap().is_same_node(Some(&text)));
+    assert_eq!((sel.anchor_offset(), sel.focus_offset()), (7, 3));
+    assert_eq!(view.read_selection(), Some(model));
+
+    view.update(make(vec![p]));
+    selection().set_base_and_extent(&text, 3, &text, 7).unwrap();
+    assert_eq!(
+        view.read_selection(),
+        Some(Selection::Text { anchor: 3, head: 7 })
+    );
+    cleanup(root);
+}

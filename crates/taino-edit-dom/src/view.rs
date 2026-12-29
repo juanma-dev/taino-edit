@@ -1,9 +1,8 @@
 //! [`EditorView`] — mount a document into a `contenteditable` element and
 //! own the [`ViewDesc`] tree that mirrors it.
 //!
-//! v0.1 / Unit A: initial render only. Incremental diff/patch, selection
-//! sync, `MutationObserver`, IME and clipboard land in subsequent units of
-//! Phase 4.
+//! The view owns the mutation observer and position index. Adapters forward
+//! input and composition events and apply the resulting transforms.
 
 use std::cell::Cell;
 
@@ -13,7 +12,8 @@ use web_sys::{Document, Element};
 
 use crate::decoration::Decoration;
 use crate::desc::ViewDesc;
-use crate::position_map::{doc_pos_to_dom, dom_to_doc_pos};
+use crate::mutations::Mutations;
+use crate::position_map::{scalar_offset, BlockIndex};
 
 /// What a [`ViewPlugin`] asks the editor to do in response to a DOM event.
 pub enum ViewAction {
@@ -56,6 +56,8 @@ pub struct EditorView {
     /// itself is "transparent" — its children become the direct children of
     /// the root element.
     children: Vec<ViewDesc>,
+    blocks: BlockIndex,
+    mutations: Mutations,
     /// `true` while an IME composition is in progress — adapters wire
     /// `compositionstart`/`compositionend` to flip it. While set,
     /// [`read_dom_changes`](EditorView::read_dom_changes) returns `None` so
@@ -123,6 +125,8 @@ impl EditorView {
         }
 
         EditorView {
+            blocks: BlockIndex::new(&children),
+            mutations: Mutations::new(&root),
             root,
             schema,
             doc,
@@ -262,8 +266,8 @@ impl EditorView {
                 continue;
             };
             let (Some((sn, so)), Some((en, eo))) = (
-                doc_pos_to_dom(&self.root, &self.children, *from),
-                doc_pos_to_dom(&self.root, &self.children, *to),
+                self.blocks.point(&self.root, &self.children, *from),
+                self.blocks.point(&self.root, &self.children, *to),
             ) else {
                 continue;
             };
@@ -415,9 +419,13 @@ impl EditorView {
             Selection::All => (0, self.doc.content().size()),
         };
 
-        let (anchor_node, anchor_off) = doc_pos_to_dom(&self.root, &self.children, anchor_pos)
+        let (anchor_node, anchor_off) = self
+            .blocks
+            .point(&self.root, &self.children, anchor_pos)
             .ok_or_else(|| JsValue::from_str("anchor out of range"))?;
-        let (focus_node, focus_off) = doc_pos_to_dom(&self.root, &self.children, head_pos)
+        let (focus_node, focus_off) = self
+            .blocks
+            .point(&self.root, &self.children, head_pos)
             .ok_or_else(|| JsValue::from_str("head out of range"))?;
 
         selection.remove_all_ranges()?;
@@ -431,19 +439,22 @@ impl EditorView {
         let window = web_sys::window()?;
         let selection = window.get_selection().ok().flatten()?;
         let anchor_node = selection.anchor_node()?;
-        let focus_node = selection.focus_node()?;
-        let anchor = dom_to_doc_pos(
+        let anchor = self.blocks.position(
             &self.root,
             &self.children,
             &anchor_node,
             selection.anchor_offset(),
         )?;
-        let head = dom_to_doc_pos(
-            &self.root,
-            &self.children,
-            &focus_node,
-            selection.focus_offset(),
-        )?;
+        let head = if selection.is_collapsed() {
+            anchor
+        } else {
+            self.blocks.position(
+                &self.root,
+                &self.children,
+                &selection.focus_node()?,
+                selection.focus_offset(),
+            )?
+        };
         Some(Selection::Text { anchor, head })
     }
 
@@ -452,8 +463,8 @@ impl EditorView {
     /// [`Transform`] that, when applied to the current doc, brings them back
     /// into sync. Returns `None` if every text run matches.
     ///
-    /// v0.1 reports the first divergent text run. Adapters wire this up
-    /// behind a `MutationObserver` so it runs on every browser-side edit.
+    /// Only blocks observed to have changed are checked. Adapters call this
+    /// from the input handler to reconcile the first divergent text run.
     /// During an IME composition (see [`composition_start`]) it returns
     /// `None` so transient glyph states never produce transactions; the
     /// host commits the change from the `compositionend` handler after
@@ -465,8 +476,24 @@ impl EditorView {
         if self.composing.get() {
             return None;
         }
+        let blocks = self.mutations.changed(&self.blocks, &self.children);
+        for (slot, &i) in blocks.iter().enumerate() {
+            if slot > 0 && blocks[slot - 1] == i {
+                continue;
+            }
+            let block = std::slice::from_ref(&self.children[i]);
+            if let Some(change) = self.read_block_change(block, self.blocks.starts[i]) {
+                self.mutations
+                    .report(i, &blocks[slot + 1..], &self.children);
+                return Some(change);
+            }
+        }
+        None
+    }
+
+    fn read_block_change(&self, block: &[ViewDesc], base: usize) -> Option<Transform> {
         let mut found = None;
-        collect_text_changes(&self.children, 0, &mut |desc, doc_pos| {
+        collect_text_changes(block, base, &mut |desc, doc_pos| {
             if found.is_some() {
                 return;
             }
@@ -474,7 +501,15 @@ impl EditorView {
                 let dom_data = text.data();
                 let doc_text = node.text().unwrap_or("");
                 if dom_data != doc_text {
-                    if let Some((offset, old_len, new_part)) = find_diff(doc_text, &dom_data) {
+                    let caret = text
+                        .owner_document()
+                        .and_then(|doc| doc.get_selection().ok().flatten())
+                        .filter(|sel| {
+                            sel.is_collapsed() && text.is_same_node(sel.focus_node().as_ref())
+                        })
+                        .map(|sel| scalar_offset(&dom_data, sel.focus_offset()));
+                    if let Some((offset, old_len, new_part)) = find_diff(doc_text, &dom_data, caret)
+                    {
                         found = Some((doc_pos + offset, old_len, new_part, node.clone()));
                     }
                 }
@@ -500,7 +535,7 @@ impl EditorView {
         // No existing text run changed. Detect text the browser inserted into a
         // previously-empty textblock (no text descriptor exists to diff), e.g.
         // typing into the new paragraph created by pressing Enter.
-        if let Some((pos, text)) = find_empty_block_text(&self.children, 0) {
+        if let Some((pos, text)) = find_empty_block_text(block, base) {
             let new_node = self.schema.text(&text, vec![]).ok()?;
             let mut transform = Transform::new(self.doc.clone());
             transform
@@ -609,14 +644,23 @@ impl EditorView {
     /// `nodeValue` in place, same-type elements recurse, and only nodes that
     /// truly changed are removed/replaced/appended.
     pub fn update(&mut self, new_doc: Node) {
+        if self.doc == new_doc {
+            return;
+        }
+        self.mutations.flush();
         let document = self
             .root
             .owner_document()
             .expect("root element has an owner Document");
-        let new_kids: Vec<Node> = new_doc.content().iter().cloned().collect();
-        let new_descs = patch_children(&document, &self.root, &self.children, &new_kids);
-        self.children = new_descs;
+        let changed = patch_children(
+            &document,
+            &self.root,
+            &mut self.children,
+            new_doc.content().children(),
+        );
+        self.blocks.refresh(&self.children, changed);
         self.doc = new_doc;
+        self.mutations.rendered();
     }
 }
 
@@ -890,106 +934,107 @@ fn same_markup(a: &Node, b: &Node) -> bool {
     a.node_type() == b.node_type() && a.attrs() == b.attrs() && a.marks() == b.marks()
 }
 
-/// Patch the children of `parent_dom` in place. Returns the new descriptors.
+/// Only reconcile the changed middle. Keep the actual descriptors and DOM
+/// nodes at both edges, even when an insertion shifts the entire suffix.
+/// Return the indices whose DOM keys may have changed or moved.
 fn patch_children(
     document: &Document,
-    parent_dom: &Element,
-    old: &[ViewDesc],
+    parent: &Element,
+    children: &mut Vec<ViewDesc>,
     new: &[Node],
-) -> Vec<ViewDesc> {
-    let mut result = Vec::with_capacity(new.len());
-    for (i, new_node) in new.iter().enumerate() {
-        if let Some(old_desc) = old.get(i) {
-            if let Some(patched) = try_patch(document, old_desc, new_node) {
-                result.push(patched);
-                continue;
-            }
-            // Different enough that we must replace.
-            let fresh = render(new_node, document);
-            let _ = parent_dom.replace_child(&fresh.dom_node(), &old_desc.dom_node());
-            result.push(fresh);
-        } else {
-            // New child past the old length: append.
-            let fresh = render(new_node, document);
-            let _ = parent_dom.append_child(&fresh.dom_node());
-            result.push(fresh);
+) -> std::ops::Range<usize> {
+    let first = children
+        .iter()
+        .zip(new)
+        .take_while(|(a, b)| a.node() == *b)
+        .count();
+    let tail = children[first..]
+        .iter()
+        .rev()
+        .zip(new[first..].iter().rev())
+        .take_while(|(a, b)| a.node() == *b)
+        .count();
+    let old_end = children.len() - tail;
+    let new_end = new.len() - tail;
+    let common = old_end.min(new_end);
+    for (desc, node) in children[first..common].iter_mut().zip(&new[first..common]) {
+        if desc.node() != node && !try_patch(document, desc, node) {
+            let fresh = render(node, document);
+            let _ = parent.replace_child(&fresh.dom_node(), &desc.dom_node());
+            *desc = fresh;
         }
     }
-    // Remove leftover old DOM nodes the new tree no longer needs.
-    for stale in old.iter().skip(new.len()) {
-        let _ = parent_dom.remove_child(&stale.dom_node());
+    if old_end == new_end {
+        return first..new_end;
     }
-    result
+    let before = children.get(old_end).map(ViewDesc::dom_node);
+    for removed in children.drain(common..old_end) {
+        let _ = parent.remove_child(&removed.dom_node());
+    }
+    let inserted = new[common..new_end].iter().map(|node| {
+        let desc = render(node, document);
+        let _ = parent.insert_before(&desc.dom_node(), before.as_ref());
+        desc
+    });
+    children.splice(common..common, inserted);
+    first..new.len()
 }
 
-/// Try to update `old` in place to match `new`; return the new desc if the
-/// patch could be applied, or `None` if the caller must remove + re-render.
-fn try_patch(document: &Document, old: &ViewDesc, new: &Node) -> Option<ViewDesc> {
-    // Structurally identical → keep the existing desc / DOM untouched.
-    if old.node() == new {
-        return Some(old.clone());
-    }
-
+/// Reuse an existing node when its DOM representation is compatible.
+fn try_patch(document: &Document, old: &mut ViewDesc, new: &Node) -> bool {
     match old {
-        ViewDesc::Text {
-            node,
-            text,
-            wrapper,
-        } => {
+        ViewDesc::Text { node, text, .. } => {
             if !new.is_text() || !same_markup(node, new) {
-                return None;
+                return false;
             }
-            let val = new.text().unwrap_or("");
-            if text.data() != val {
-                text.set_data(val);
+            let value = new.text().unwrap_or_default();
+            if text.data() != value {
+                text.set_data(value);
             }
-            Some(ViewDesc::Text {
-                node: new.clone(),
-                text: text.clone(),
-                wrapper: wrapper.clone(),
-            })
+            *node = new.clone();
         }
         ViewDesc::Element {
             node,
             dom,
             children,
         } => {
-            if new.is_text() || node.node_type() != new.node_type() || node.attrs() != new.attrs() {
-                return None;
+            if new.is_text() || !same_markup(node, new) {
+                return false;
             }
-            // If the old view had no children, the DOM may carry foreign nodes:
-            // our trailing <br>, or text the browser typed into a previously
-            // empty block that the read-back just folded into the model. Clear
-            // them so `patch_children` rebuilds from the model without
-            // duplicating content.
+            // Empty blocks may have a trailing break and browser-inserted
+            // text that has just been committed to the model.
             if children.is_empty() {
-                while let Some(c) = dom.first_child() {
-                    if dom.remove_child(&c).is_err() {
-                        break; // never spin if a child can't be removed
-                    }
-                }
+                dom.set_text_content(None);
             }
-            let new_kids: Vec<Node> = new.content().iter().cloned().collect();
-            let new_children = patch_children(document, dom, children, &new_kids);
-            // Keep the empty-textblock trailing break in sync.
+            patch_children(document, dom, children, new.content().children());
             if is_textblock(new) {
-                reconcile_trailing_break(document, dom, new_children.is_empty());
+                reconcile_trailing_break(document, dom, children.is_empty());
             }
-            Some(ViewDesc::Element {
-                node: new.clone(),
-                dom: dom.clone(),
-                children: new_children,
-            })
+            *node = new.clone();
         }
     }
+    true
 }
 
-fn find_diff(a: &str, b: &str) -> Option<(usize, usize, String)> {
+fn find_diff(a: &str, b: &str, caret: Option<usize>) -> Option<(usize, usize, String)> {
     let a_chars: Vec<char> = a.chars().collect();
     let b_chars: Vec<char> = b.chars().collect();
     let a_len = a_chars.len();
     let b_len = b_chars.len();
 
+    // With repeated characters several diffs describe the same text. Prefer
+    // the insertion/deletion ending at the browser caret when it is exact.
+    if let Some(end) = caret.filter(|&end| end <= b_len) {
+        let inserted = b_len.saturating_sub(a_len);
+        let removed = a_len.saturating_sub(b_len);
+        if (inserted > 0 || removed > 0) && end >= inserted {
+            let start = end - inserted;
+            if a_chars[..start] == b_chars[..start] && a_chars[start + removed..] == b_chars[end..]
+            {
+                return Some((start, removed, b_chars[start..end].iter().collect()));
+            }
+        }
+    }
     let mut prefix_len = 0;
     while prefix_len < a_len && prefix_len < b_len && a_chars[prefix_len] == b_chars[prefix_len] {
         prefix_len += 1;

@@ -211,3 +211,19 @@ fn update_recurses_into_nested_children() {
     assert!(p2_before == p2_after, "second <p> element reused");
     assert_eq!(inner_html(&view), "<p>X</p><p>y</p>");
 }
+
+#[wasm_bindgen_test]
+fn inserting_and_removing_a_block_preserves_the_unchanged_suffix() {
+    let s = schema();
+    let a = para(&s, "first");
+    let b = para(&s, "last");
+    let original = doc(&s, vec![a.clone(), b.clone()]);
+    let mut view = make_view(original.clone(), s.clone());
+    let last = view.root().last_child().unwrap();
+    view.update(doc(&s, vec![a, para(&s, "middle"), b]));
+    assert!(last.is_same_node(view.root().last_child().as_ref()));
+    assert_eq!(inner_html(&view), "<p>first</p><p>middle</p><p>last</p>");
+    view.update(original);
+    assert!(last.is_same_node(view.root().last_child().as_ref()));
+    assert!(view.read_dom_changes().is_none());
+}
