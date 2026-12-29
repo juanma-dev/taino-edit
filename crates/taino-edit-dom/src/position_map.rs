@@ -15,8 +15,89 @@ use web_sys::Element;
 
 use crate::desc::ViewDesc;
 
-fn node_eq(a: &web_sys::Node, b: &web_sys::Node) -> bool {
-    JsValue::from(a) == JsValue::from(b)
+/// Root children keep stable DOM identities. A text edit only changes the
+/// following numeric offsets, never the DOM keys of unaffected blocks.
+pub(crate) struct BlockIndex {
+    by_node: js_sys::WeakMap,
+    pub(super) starts: Vec<usize>,
+}
+
+impl BlockIndex {
+    pub fn new(children: &[ViewDesc]) -> Self {
+        let mut index = Self {
+            by_node: js_sys::WeakMap::new(),
+            starts: vec![0],
+        };
+        index.refresh(children, 0..children.len());
+        index
+    }
+
+    pub fn refresh(&mut self, children: &[ViewDesc], changed: std::ops::Range<usize>) {
+        self.starts.truncate(changed.start + 1);
+        let mut pos = self.starts[changed.start];
+        for (i, child) in children.iter().enumerate().skip(changed.start) {
+            if i < changed.end {
+                self.by_node.set(&child.dom_node(), &JsValue::from(i));
+            }
+            pos += child.node().node_size();
+            self.starts.push(pos);
+        }
+    }
+
+    pub fn point(
+        &self,
+        root: &Element,
+        children: &[ViewDesc],
+        pos: usize,
+    ) -> Option<(web_sys::Node, u32)> {
+        match self.starts.binary_search(&pos) {
+            Ok(i) => Some((root.clone().into(), i as u32)),
+            Err(i) => {
+                let block = i.checked_sub(1)?;
+                resolve_child(children.get(block)?, pos - self.starts[block])
+            }
+        }
+    }
+
+    pub fn position(
+        &self,
+        root: &Element,
+        children: &[ViewDesc],
+        target: &web_sys::Node,
+        offset: u32,
+    ) -> Option<usize> {
+        if root.is_same_node(Some(target)) {
+            return self.starts.get(offset as usize).copied();
+        }
+        let i = self.block(children, target)?;
+        inside_for_dom(&children[i], target, offset, self.starts[i])
+    }
+
+    pub fn block(&self, children: &[ViewDesc], target: &web_sys::Node) -> Option<usize> {
+        let mut node = target.clone();
+        loop {
+            if let Some(index) = self.by_node.get(&node).as_f64() {
+                let i = index as usize;
+                // A retained selection may refer to a detached, replaced node.
+                if children.get(i)?.dom_node().is_same_node(Some(&node)) {
+                    return Some(i);
+                }
+            }
+            node = node.parent_node()?;
+        }
+    }
+}
+
+// Browsers use UTF-16 units, Taino uses scalar values. Only the selected
+// run needs converting. A half-surrogate offset resolves before the scalar.
+pub(crate) fn scalar_offset(text: &str, offset: u32) -> usize {
+    let mut units = 0;
+    text.chars()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= offset as usize
+        })
+        .count()
 }
 
 /// Map document position `pos` to a DOM selection point.
@@ -32,7 +113,7 @@ pub fn doc_pos_to_dom(
             return Some((root.clone().into(), idx as u32));
         }
         if pos > cur && pos < cur + nsize {
-            return resolve_inside(desc, pos - cur - 1);
+            return resolve_child(desc, pos - cur);
         }
         cur += nsize;
     }
@@ -42,10 +123,14 @@ pub fn doc_pos_to_dom(
     None
 }
 
-fn resolve_inside(desc: &ViewDesc, content_offset: usize) -> Option<(web_sys::Node, u32)> {
+fn resolve_child(desc: &ViewDesc, offset: usize) -> Option<(web_sys::Node, u32)> {
     match desc {
-        ViewDesc::Text { text, .. } => Some((text.clone().into(), content_offset as u32)),
+        ViewDesc::Text { text, node, .. } => {
+            let units: usize = node.text()?.chars().take(offset).map(char::len_utf16).sum();
+            Some((text.clone().into(), units as u32))
+        }
         ViewDesc::Element { dom, children, .. } => {
+            let content_offset = offset.checked_sub(1)?;
             let mut cur = 0usize;
             for (idx, c) in children.iter().enumerate() {
                 let csize = c.node().node_size();
@@ -53,15 +138,7 @@ fn resolve_inside(desc: &ViewDesc, content_offset: usize) -> Option<(web_sys::No
                     return Some((dom.clone().into(), idx as u32));
                 }
                 if content_offset > cur && content_offset < cur + csize {
-                    // Offset into `c`, measured from its start. Descending into
-                    // an element child skips its opening token (text nodes have
-                    // none), so subtract 1 for elements.
-                    let inner = content_offset - cur;
-                    let inner = match c {
-                        ViewDesc::Element { .. } => inner - 1,
-                        ViewDesc::Text { .. } => inner,
-                    };
-                    return resolve_inside(c, inner);
+                    return resolve_child(c, content_offset - cur);
                 }
                 cur += csize;
             }
@@ -80,8 +157,7 @@ pub fn dom_to_doc_pos(
     dom_node: &web_sys::Node,
     offset: u32,
 ) -> Option<usize> {
-    let root_node: web_sys::Node = root.clone().into();
-    if node_eq(&root_node, dom_node) {
+    if root.is_same_node(Some(dom_node)) {
         let mut pos = 0;
         for (i, desc) in children.iter().enumerate() {
             if i == offset as usize {
@@ -94,7 +170,7 @@ pub fn dom_to_doc_pos(
 
     let mut pos = 0usize;
     for desc in children {
-        if let Some(p) = inside_for_dom(desc, dom_node, offset, pos + 1) {
+        if let Some(p) = inside_for_dom(desc, dom_node, offset, pos) {
             return Some(p);
         }
         pos += desc.node().node_size();
@@ -106,7 +182,7 @@ fn inside_for_dom(
     desc: &ViewDesc,
     target: &web_sys::Node,
     offset: u32,
-    pos_at_content_start: usize,
+    start: usize,
 ) -> Option<usize> {
     match desc {
         ViewDesc::Text {
@@ -114,44 +190,30 @@ fn inside_for_dom(
             wrapper,
             node,
         } => {
-            let tn: web_sys::Node = text.clone().into();
-            if node_eq(&tn, target) {
-                return Some(pos_at_content_start + offset as usize);
+            if text.is_same_node(Some(target)) {
+                return Some(start + scalar_offset(node.text()?, offset));
             }
             if let Some(w) = wrapper {
-                let wn: web_sys::Node = w.clone().into();
-                if node_eq(&wn, target) {
+                if w.is_same_node(Some(target)) {
                     let len = node.node_size();
-                    return Some(if offset == 0 {
-                        pos_at_content_start
-                    } else {
-                        pos_at_content_start + len
-                    });
+                    return Some(if offset == 0 { start } else { start + len });
                 }
             }
             None
         }
         ViewDesc::Element { dom, children, .. } => {
-            let dn: web_sys::Node = dom.clone().into();
-            if node_eq(&dn, target) {
-                let mut pos = pos_at_content_start;
-                for (i, c) in children.iter().enumerate() {
-                    if i == offset as usize {
-                        return Some(pos);
-                    }
-                    pos += c.node().node_size();
-                }
-                return Some(pos);
+            let mut pos = start + 1;
+            if dom.is_same_node(Some(target)) {
+                return Some(
+                    pos + children
+                        .iter()
+                        .take(offset as usize)
+                        .map(|c| c.node().node_size())
+                        .sum::<usize>(),
+                );
             }
-            let mut pos = pos_at_content_start;
             for c in children {
-                // A child element's content starts one past its own position
-                // (its opening token); a text child's chars start at `pos`.
-                let child_start = match c {
-                    ViewDesc::Element { .. } => pos + 1,
-                    ViewDesc::Text { .. } => pos,
-                };
-                if let Some(p) = inside_for_dom(c, target, offset, child_start) {
+                if let Some(p) = inside_for_dom(c, target, offset, pos) {
                     return Some(p);
                 }
                 pos += c.node().node_size();
