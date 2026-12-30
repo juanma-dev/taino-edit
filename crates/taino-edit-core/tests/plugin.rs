@@ -73,15 +73,8 @@ impl Plugin for DocLen {
     fn init(&self, state: &EditorState) -> usize {
         state.doc().text_content().chars().count()
     }
-    fn apply(&self, _tx: &Transaction, prev: &EditorState, _state: usize) -> usize {
-        // Apply runs after the doc was mutated — `prev.doc()` is still
-        // the pre-tx doc, so the caller's view of state.apply observes
-        // the new doc-length only after the next state is constructed.
-        // The next state then re-runs init on the new doc by virtue of
-        // PluginStates::apply calling Plugin::apply with the NEW doc
-        // available via... hmm actually `prev_state` IS the new state
-        // post-doc here. Let me just recompute from prev.
-        prev.doc().text_content().chars().count()
+    fn apply(&self, tx: &Transaction, _prev: &EditorState, _state: usize) -> usize {
+        tx.doc().text_content().chars().count()
     }
 }
 
@@ -156,4 +149,30 @@ fn back_compat_editor_state_new_works_without_plugins() {
     let state = EditorState::new(doc, s);
     assert!(state.plugin(COUNTER_KEY).is_none());
     assert_eq!(state.doc().text_content(), "hi");
+}
+
+#[test]
+fn undo_and_redo_update_plugins_once_per_group() {
+    let s = schema();
+    let plugins = PluginSet::new().with(Counter).with(DocLen);
+    let mut state = EditorState::with_plugins(make_doc(&s, "hi"), s.clone(), plugins);
+    for letter in ["b", "a"] {
+        let mut tx = state.tr();
+        let fragment = taino_edit_core::Fragment::from_node(s.text(letter, vec![]).unwrap());
+        tx.transform()
+            .insert(1, taino_edit_core::Slice::new(fragment, 0, 0), &s)
+            .unwrap();
+        tx.join_history();
+        state = state.apply(tx);
+    }
+    assert_eq!(state.plugin(DOC_LEN_KEY), Some(&4));
+    assert_eq!(state.plugin(COUNTER_KEY), Some(&2));
+    let undone = state.undo().unwrap();
+    assert_eq!(undone.doc().text_content(), "hi");
+    assert_eq!(undone.plugin(DOC_LEN_KEY), Some(&2));
+    assert_eq!(undone.plugin(COUNTER_KEY), Some(&3));
+    let redone = undone.redo().unwrap();
+    assert_eq!(redone.doc(), state.doc());
+    assert_eq!(redone.plugin(DOC_LEN_KEY), Some(&4));
+    assert_eq!(redone.plugin(COUNTER_KEY), Some(&4));
 }

@@ -279,9 +279,7 @@ fn wire_events(
 
         // `input`: text typed or deleted in a text node.
         let cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
-            if let Some(Some(transform)) = with_view(runtime, |v| v.read_dom_changes()) {
-                apply_transform(state, &transform);
-            }
+            apply_view_edit(runtime, state, EditorView::read_dom_changes);
         });
         register("input", cb);
 
@@ -347,14 +345,10 @@ fn wire_events(
         register("compositionstart", cb);
 
         let cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
-            let transform = with_view(runtime, |v| {
+            apply_view_edit(runtime, state, |v| {
                 v.composition_end();
                 v.read_dom_changes()
-            })
-            .flatten();
-            if let Some(t) = transform {
-                apply_transform(state, &t);
-            }
+            });
         });
         register("compositionend", cb);
 
@@ -371,7 +365,7 @@ fn wire_events(
             let md = data.get_data("text/markdown").unwrap_or_default();
             let html = data.get_data("text/html").unwrap_or_default();
             let text = data.get_data("text/plain").unwrap_or_default();
-            let transform = with_view(runtime, |v| {
+            apply_view_edit(runtime, state, |v| {
                 if !md.is_empty() {
                     v.paste_markdown(&md)
                 } else if !html.is_empty() {
@@ -381,11 +375,7 @@ fn wire_events(
                 } else {
                     None
                 }
-            })
-            .flatten();
-            if let Some(t) = transform {
-                apply_transform(state, &t);
-            }
+            });
         });
         register("paste", cb);
 
@@ -458,15 +448,27 @@ fn with_view<R>(
     rt.with_value(|r| r.as_ref().map(|r| f(&r.view)))
 }
 
-fn apply_transform(state: RwSignal<EditorState>, tr: &Transform) {
-    state.update(|s| {
-        let mut tx = s.tr();
-        for step in tr.steps() {
-            if tx.transform().step(step.clone(), s.schema()).is_err() {
-                return; // bail without committing on schema rejection
+/// Accept an edit from the mounted document and advance the view before
+/// the next input event, even when both arrive before the effect runs.
+fn apply_view_edit(
+    runtime: StoredValue<Option<EditorRuntime>, LocalStorage>,
+    state: RwSignal<EditorState>,
+    edit: impl FnOnce(&EditorView) -> Option<Transform>,
+) {
+    runtime.update_value(|rt| {
+        let Some(r) = rt.as_mut() else { return };
+        let Some(tr) = edit(&r.view) else { return };
+        state.update(|s| {
+            // A newer external document may still be waiting to render.
+            if s.doc() != r.view.doc() {
+                return;
             }
-        }
-        *s = s.apply(tx);
+            // The view already applied and validated the steps.
+            let mut tx = s.tr();
+            *tx.transform() = tr;
+            *s = s.apply(tx);
+            r.view.update(s.doc().clone());
+        });
     });
 }
 

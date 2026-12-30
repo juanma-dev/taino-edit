@@ -14,6 +14,7 @@
 
 pub mod decoration;
 pub mod desc;
+mod mutations;
 pub mod position_map;
 pub mod view;
 pub mod view_html;

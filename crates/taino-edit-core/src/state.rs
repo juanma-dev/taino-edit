@@ -11,18 +11,10 @@ use crate::node::Node;
 use crate::plugin::{Plugin, PluginKey, PluginSet, PluginStates};
 use crate::schema::Schema;
 use crate::selection::Selection;
-use crate::step::{Step, StepError};
+use crate::step::Step;
 use crate::transform::Transform;
 
 const DEFAULT_HISTORY_DEPTH: usize = 100;
-
-fn apply_steps(doc: &Node, steps: &[Box<dyn Step>], schema: &Schema) -> Result<Node, StepError> {
-    let mut cur = doc.clone();
-    for s in steps {
-        cur = s.apply(&cur, schema)?;
-    }
-    Ok(cur)
-}
 
 #[derive(Debug, Clone)]
 struct HistEntry {
@@ -217,33 +209,41 @@ impl EditorState {
 
     /// Undo the most recent group, or `None` if nothing to undo.
     pub fn undo(&self) -> Option<EditorState> {
-        let entry = self.history.done.last()?.clone();
-        let doc = apply_steps(&self.doc, &entry.undo, &self.schema).ok()?;
-        let mut history = self.history.clone();
-        history.done.pop();
-        history.undone.push(entry.clone());
-        Some(EditorState {
-            doc,
-            selection: entry.selection_before,
-            schema: self.schema.clone(),
-            history,
-            plugins: self.plugins.clone(),
-        })
+        self.replay(HistoryIntent::Undo)
     }
 
     /// Redo the most recently undone group, or `None`.
     pub fn redo(&self) -> Option<EditorState> {
-        let entry = self.history.undone.last()?.clone();
-        let doc = apply_steps(&self.doc, &entry.redo, &self.schema).ok()?;
+        self.replay(HistoryIntent::Redo)
+    }
+
+    // Replay the whole group as one transaction so plugins see the new
+    // document, mapping and selection exactly once, just as for an edit.
+    fn replay(&self, intent: HistoryIntent) -> Option<EditorState> {
         let mut history = self.history.clone();
-        history.undone.pop();
-        history.done.push(entry.clone());
+        let (from, to) = match intent {
+            HistoryIntent::Undo => (&mut history.done, &mut history.undone),
+            HistoryIntent::Redo => (&mut history.undone, &mut history.done),
+        };
+        let entry = from.pop()?;
+        let (steps, selection) = match intent {
+            HistoryIntent::Undo => (&entry.undo, entry.selection_before),
+            HistoryIntent::Redo => (&entry.redo, entry.selection_after),
+        };
+        let mut tx = self.tr();
+        tx.no_history()
+            .set_selection(selection)
+            .set_history_intent(intent);
+        for step in steps {
+            tx.transform().step(step.clone(), &self.schema).ok()?;
+        }
+        to.push(entry);
         Some(EditorState {
-            doc,
-            selection: entry.selection_after,
+            doc: tx.doc().clone(),
+            selection,
             schema: self.schema.clone(),
             history,
-            plugins: self.plugins.clone(),
+            plugins: self.plugins.apply(&tx, self),
         })
     }
 }

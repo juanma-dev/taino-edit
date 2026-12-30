@@ -211,3 +211,64 @@ fn update_recurses_into_nested_children() {
     assert!(p2_before == p2_after, "second <p> element reused");
     assert_eq!(inner_html(&view), "<p>X</p><p>y</p>");
 }
+
+#[wasm_bindgen_test]
+fn inserting_and_removing_a_block_preserves_the_unchanged_suffix() {
+    let s = schema();
+    let a = para(&s, "first");
+    let b = para(&s, "last");
+    let original = doc(&s, vec![a.clone(), b.clone()]);
+    let mut view = make_view(original.clone(), s.clone());
+    let last = view.root().last_child().unwrap();
+    view.update(doc(&s, vec![a, para(&s, "middle"), b]));
+    assert!(last.is_same_node(view.root().last_child().as_ref()));
+    assert_eq!(inner_html(&view), "<p>first</p><p>middle</p><p>last</p>");
+    view.update(original);
+    assert!(last.is_same_node(view.root().last_child().as_ref()));
+    assert!(view.read_dom_changes().is_none());
+}
+
+#[wasm_bindgen_test]
+fn interleaved_insertions_and_deletions_reuse_repeated_blocks_in_order() {
+    let s = schema();
+    let blocks = |lines: &[&str]| doc(&s, lines.iter().map(|line| para(&s, line)).collect());
+    let original = blocks(&["start", "same", "same", "end"]);
+    let mut view = make_view(original.clone(), s.clone());
+    let before: Vec<_> = view.children().iter().map(|d| d.dom_node()).collect();
+
+    view.update(blocks(&[
+        "start", "a", "same", "b", "c", "same", "d", "end",
+    ]));
+    assert_eq!(
+        inner_html(&view),
+        "<p>start</p><p>a</p><p>same</p><p>b</p><p>c</p><p>same</p><p>d</p><p>end</p>"
+    );
+    for (node, i) in before.iter().zip([0, 2, 5, 7]) {
+        assert!(node.is_same_node(Some(&view.children()[i].dom_node())));
+    }
+
+    view.update(original);
+    assert_eq!(
+        inner_html(&view),
+        "<p>start</p><p>same</p><p>same</p><p>end</p>"
+    );
+    for (i, node) in before.iter().enumerate() {
+        assert!(node.is_same_node(Some(&view.children()[i].dom_node())));
+    }
+    assert!(view.read_dom_changes().is_none());
+}
+
+#[wasm_bindgen_test]
+fn partial_subsequence_with_an_edit_falls_back_without_extra_nodes() {
+    let s = schema();
+    let original = doc(&s, vec![para(&s, "a"), para(&s, "b")]);
+    let mut view = make_view(original.clone(), s.clone());
+    view.update(doc(
+        &s,
+        vec![para(&s, "x"), para(&s, "a"), para(&s, "edited")],
+    ));
+    assert_eq!(inner_html(&view), "<p>x</p><p>a</p><p>edited</p>");
+    view.update(original);
+    assert_eq!(inner_html(&view), "<p>a</p><p>b</p>");
+    assert!(view.read_dom_changes().is_none());
+}

@@ -108,6 +108,65 @@ async fn typing_into_a_text_node_updates_the_state() {
 }
 
 #[wasm_bindgen_test]
+async fn delayed_input_commits_once_and_preserves_history() {
+    let host = host();
+    let s = schema();
+    let state = RwSignal::new(EditorState::new(doc(&s, vec![para(&s, "Hello")]), s));
+    leptos::mount::mount_to(host.clone(), move || view! { <TainoEditor state=state /> }).forget();
+    settle().await;
+
+    let (editor, text) = dom_handles(&host);
+    text.set_data("Hello!");
+    settle().await; // MutationObserver ran before input.
+    fire(&editor, "input");
+    settle().await;
+    fire(&editor, "input");
+    let edited = state.get_untracked();
+    assert_eq!(edited.doc().text_content(), "Hello!");
+    assert_eq!(edited.history().undo_depth(), 1);
+    assert_eq!(edited.undo().unwrap().doc().text_content(), "Hello");
+}
+
+#[wasm_bindgen_test]
+async fn consecutive_inputs_before_the_effect_use_the_latest_document() {
+    let host = host();
+    let s = schema();
+    let state = RwSignal::new(EditorState::new(doc(&s, vec![para(&s, "Hello")]), s));
+    leptos::mount::mount_to(host.clone(), move || view! { <TainoEditor state=state /> }).forget();
+    settle().await;
+
+    let (editor, text) = dom_handles(&host);
+    for value in ["Hello!", "Hello!!"] {
+        text.set_data(value);
+        fire(&editor, "input");
+    }
+    settle().await;
+    let edited = state.get_untracked();
+    assert_eq!(edited.doc().text_content(), "Hello!!");
+    assert_eq!(edited.undo().unwrap().doc().text_content(), "Hello!");
+}
+
+#[wasm_bindgen_test]
+async fn pending_external_document_is_not_overwritten_by_stale_input() {
+    let host = host();
+    let s = schema();
+    let state = RwSignal::new(EditorState::new(
+        doc(&s, vec![para(&s, "Hello")]),
+        s.clone(),
+    ));
+    leptos::mount::mount_to(host.clone(), move || view! { <TainoEditor state=state /> }).forget();
+    settle().await;
+
+    let (editor, text) = dom_handles(&host);
+    state.set(EditorState::new(doc(&s, vec![para(&s, "Replacement")]), s));
+    text.set_data("Hello!");
+    fire(&editor, "input");
+    settle().await;
+    assert_eq!(state.get_untracked().doc().text_content(), "Replacement");
+    assert_eq!(editor.text_content().unwrap(), "Replacement");
+}
+
+#[wasm_bindgen_test]
 async fn input_during_composition_does_not_commit() {
     let host = host();
     let s = schema();
