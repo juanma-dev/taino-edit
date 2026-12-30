@@ -957,6 +957,21 @@ fn patch_children(
     let old_end = children.len() - tail;
     let new_end = new.len() - tail;
     let common = old_end.min(new_end);
+    // A single contiguous insertion or deletion already has an empty
+    // middle on one side. Only check for multiple gaps when both remain.
+    if old_end != new_end
+        && first < common
+        && patch_interleaved(
+            document,
+            parent,
+            children,
+            first..old_end,
+            &new[first..new_end],
+        )
+    {
+        // Unchanged nodes, including the suffix, can have new block indices.
+        return first..new.len();
+    }
     for (desc, node) in children[first..common].iter_mut().zip(&new[first..common]) {
         if desc.node() != node && !try_patch(document, desc, node) {
             let fresh = render(node, document);
@@ -978,6 +993,60 @@ fn patch_children(
     });
     children.splice(common..common, inserted);
     first..new.len()
+}
+
+/// Multiple insertions or deletions can shift every later sibling. Check
+/// that the shorter sequence occurs in order before touching the DOM, so
+/// mixed edits can still use the normal positional patch. Both passes
+/// consume matches from left to right, including repeated identical nodes.
+fn patch_interleaved(
+    document: &Document,
+    parent: &Element,
+    children: &mut Vec<ViewDesc>,
+    range: std::ops::Range<usize>,
+    new: &[Node],
+) -> bool {
+    let mut old_nodes = children[range.clone()].iter().map(ViewDesc::node);
+    let mut new_nodes = new.iter();
+    let inserting = new.len() > range.len();
+    let matches = if inserting {
+        old_nodes.all(|old| new_nodes.any(|node| node == old))
+    } else {
+        new_nodes.all(|node| old_nodes.any(|old| node == old))
+    };
+    if !matches {
+        return false;
+    }
+
+    let first = range.start;
+    let mut result = Vec::with_capacity(new.len());
+    if inserting {
+        let suffix = children.get(range.end).map(ViewDesc::dom_node);
+        let mut old = children.drain(range).peekable();
+        for node in new {
+            if old.peek().is_some_and(|desc| desc.node() == node) {
+                result.push(old.next().unwrap());
+            } else {
+                let before = old.peek().map(|desc| desc.dom_node());
+                let fresh = render(node, document);
+                let _ =
+                    parent.insert_before(&fresh.dom_node(), before.as_ref().or(suffix.as_ref()));
+                result.push(fresh);
+            }
+        }
+    } else {
+        let mut keep = new.iter().peekable();
+        for desc in children.drain(range) {
+            if keep.peek().is_some_and(|node| desc.node() == *node) {
+                result.push(desc);
+                keep.next();
+            } else {
+                let _ = parent.remove_child(&desc.dom_node());
+            }
+        }
+    }
+    children.splice(first..first, result);
+    true
 }
 
 /// Reuse an existing node when its DOM representation is compatible.

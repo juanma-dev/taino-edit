@@ -309,3 +309,30 @@ fn utf16_selection_tracks_insertions_before_the_same_text_node() {
     );
     cleanup(root);
 }
+
+#[wasm_bindgen_test]
+fn interleaved_blocks_preserve_a_backwards_selection_and_refresh_positions() {
+    let s = schema();
+    let make = |blocks| s.node("doc", Default::default(), blocks, vec![]).unwrap();
+    let p = para(&s, "hello");
+    let note = para(&s, "note");
+    let original = make(vec![p.clone()]);
+    let (mut view, root) = attach(original.clone(), s.clone());
+    let text = root.first_child().unwrap().first_child().unwrap();
+    selection().set_base_and_extent(&text, 4, &text, 1).unwrap();
+    let offset = note.node_size();
+    view.update(make(vec![note.clone(), p, note]));
+    let shifted = Selection::Text {
+        anchor: offset + 5,
+        head: offset + 2,
+    };
+    assert_eq!(view.read_selection(), Some(shifted));
+    view.set_selection(shifted).unwrap();
+    assert!(selection().anchor_node().unwrap().is_same_node(Some(&text)));
+    view.update(original);
+    assert_eq!(
+        view.read_selection(),
+        Some(Selection::Text { anchor: 5, head: 2 })
+    );
+    cleanup(root);
+}
